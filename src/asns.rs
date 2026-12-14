@@ -3,7 +3,7 @@ use log::{debug, error, info, warn};
 use std::cmp::{Eq, Ord, Ordering, PartialEq, PartialOrd};
 use std::collections::{BTreeSet, HashMap};
 use std::io::prelude::*;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Bound::{Included, Unbounded};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -38,6 +38,28 @@ impl PartialOrd for Asn {
 }
 
 impl Asn {
+    /// CIDR blocks covering the range [first_ip, last_ip]. Ranges that are not
+    /// aligned to a single prefix are split into the minimal set of CIDRs.
+    pub fn net_ranges(&self) -> Vec<String> {
+        match (self.first_ip, self.last_ip) {
+            (IpAddr::V4(f), IpAddr::V4(l)) => {
+                range_to_cidrs(u32::from(f) as u128, u32::from(l) as u128, 32)
+                    .into_iter()
+                    .map(|(n, p)| format!("{}/{}", Ipv4Addr::from(n as u32), p))
+                    .collect()
+            }
+            (IpAddr::V6(f), IpAddr::V6(l)) => range_to_cidrs(u128::from(f), u128::from(l), 128)
+                .into_iter()
+                .map(|(n, p)| format!("{}/{}", Ipv6Addr::from(n), p))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn net_range(&self) -> String {
+        self.net_ranges().join(", ")
+    }
+
     fn from_single_ip(ip: IpAddr) -> Self {
         Self {
             first_ip: ip,
@@ -47,6 +69,30 @@ impl Asn {
             description: Arc::from(""),
         }
     }
+}
+
+fn range_to_cidrs(mut start: u128, end: u128, bits: u32) -> Vec<(u128, u32)> {
+    let mut cidrs = Vec::new();
+    if start > end {
+        return cidrs;
+    }
+    loop {
+        let align = if start == 0 { bits } else { start.trailing_zeros().min(bits) };
+        let span = match (end - start).checked_add(1) {
+            Some(n) => 127 - n.leading_zeros(),
+            None => 128,
+        };
+        let size_log = align.min(span);
+        cidrs.push((start, bits - size_log));
+        if size_log >= 128 {
+            break;
+        }
+        match start.checked_add(1u128 << size_log) {
+            Some(next) if next <= end => start = next,
+            _ => break,
+        }
+    }
+    cidrs
 }
 
 pub struct Asns {
@@ -114,6 +160,11 @@ impl Asns {
                 .await
             {
                 Ok(res) => {
+                    debug!(
+                        "HTTP response: {} (Content-Length: {:?})",
+                        res.status(),
+                        res.content_length()
+                    );
                     if !res.status().is_success() {
                         error!("Unable to load the database, status: {}", res.status());
                         warn!("HTTP request failed, attempting to use cached data");
@@ -153,6 +204,8 @@ impl Asns {
             return Err("Unsupported URL scheme");
         };
 
+        debug!("Database file read: {} bytes (compressed)", bytes.len());
+
         // Save successful download to cache
         if url.starts_with("http://") || url.starts_with("https://") {
             Self::save_to_cache(&bytes);
@@ -184,12 +237,14 @@ impl Asns {
             error!("Unable to decompress the database");
             return Err("Unable to decompress the database");
         }
+        debug!("Database decompressed: {} bytes", data.len());
 
         // String interning pools to deduplicate country codes and descriptions
         let mut country_pool: HashMap<String, Arc<str>> = HashMap::new();
         let mut description_pool: HashMap<String, Arc<str>> = HashMap::new();
 
         let mut asns = BTreeSet::new();
+        let mut invalid_lines = 0usize;
         for line in data.split_terminator('\n') {
             if line.trim().is_empty() {
                 continue;
@@ -199,6 +254,7 @@ impl Asns {
                 Some(ip) => ip,
                 None => {
                     warn!("Invalid IP address in line: {}", line);
+                    invalid_lines += 1;
                     continue;
                 }
             };
@@ -206,6 +262,7 @@ impl Asns {
                 Some(ip) => ip,
                 None => {
                     warn!("Invalid IP address in line: {}", line);
+                    invalid_lines += 1;
                     continue;
                 }
             };
@@ -213,6 +270,7 @@ impl Asns {
                 Some(num) => num,
                 None => {
                     warn!("Invalid ASN number in line: {}", line);
+                    invalid_lines += 1;
                     continue;
                 }
             };
@@ -241,6 +299,14 @@ impl Asns {
             asns.insert(asn);
         }
 
+        let ipv4_entries = asns.iter().filter(|a| a.first_ip.is_ipv4()).count();
+        debug!(
+            "Parsed entries: {} IPv4, {} IPv6, {} announced, {} invalid line(s) skipped",
+            ipv4_entries,
+            asns.len() - ipv4_entries,
+            asns.iter().filter(|a| a.number > 0).count(),
+            invalid_lines
+        );
         info!(
             "Database loaded with {} entries ({} unique countries, {} unique descriptions)",
             asns.len(),
@@ -256,5 +322,58 @@ impl Asns {
             Some(found) if ip <= found.last_ip && found.number > 0 => Some(found),
             _ => None,
         }
+    }
+
+    pub fn lookup_by_as_number(&self, number: u32) -> Vec<&Asn> {
+        self.asns.iter().filter(|a| a.number == number).collect()
+    }
+
+    pub fn lookup_by_country(&self, country: &str) -> Vec<&Asn> {
+        self.asns
+            .iter()
+            .filter(|a| a.number > 0 && a.country.eq_ignore_ascii_case(country))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asn(first: &str, last: &str) -> Asn {
+        Asn {
+            first_ip: IpAddr::from_str(first).unwrap(),
+            last_ip: IpAddr::from_str(last).unwrap(),
+            number: 1,
+            country: Arc::from("ES"),
+            description: Arc::from(""),
+        }
+    }
+
+    #[test]
+    fn single_cidr() {
+        assert_eq!(
+            asn("150.214.0.0", "150.214.255.255").net_range(),
+            "150.214.0.0/16"
+        );
+        assert_eq!(asn("1.2.3.4", "1.2.3.4").net_range(), "1.2.3.4/32");
+        assert_eq!(asn("0.0.0.0", "255.255.255.255").net_range(), "0.0.0.0/0");
+        assert_eq!(
+            asn("2001:db8::", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff").net_range(),
+            "2001:db8::/32"
+        );
+        assert_eq!(asn("::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff").net_range(), "::/0");
+    }
+
+    #[test]
+    fn unaligned_range() {
+        assert_eq!(
+            asn("10.0.0.1", "10.0.0.6").net_ranges(),
+            vec!["10.0.0.1/32", "10.0.0.2/31", "10.0.0.4/31", "10.0.0.6/32"]
+        );
+        assert_eq!(
+            asn("192.168.0.0", "192.168.2.255").net_range(),
+            "192.168.0.0/23, 192.168.2.0/24"
+        );
     }
 }

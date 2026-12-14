@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>iptoasn - lookup</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    margin: 0 auto; padding: 1rem; max-width: 60rem;
+    color: #222; background: #fff; line-height: 1.4;
+  }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.15rem; }
+  fieldset { border: 1px solid #ccc; padding: .75rem; margin: 0 0 1rem; }
+  legend { padding: 0 .25rem; }
+  label { display: inline-block; margin-right: 1rem; }
+  .row { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .row input[type=text], .row input[type=url] { flex: 1 1 14rem; min-width: 0; }
+  input[type=text], input[type=url], button {
+    font: inherit; padding: .4rem .5rem; border: 1px solid #999; border-radius: 3px;
+  }
+  button { background: #f4f4f4; cursor: pointer; }
+  button:disabled { cursor: wait; opacity: .6; }
+  .error { color: #a00; }
+  .muted { color: #666; font-size: .9rem; word-break: break-all; }
+  .table-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  th, td { border: 1px solid #ddd; padding: .3rem .5rem; text-align: left; vertical-align: top; }
+  th { background: #f4f4f4; }
+  td { word-break: break-word; }
+  th.resizable { position: relative; }
+  .col-resizer {
+    position: absolute; top: 0; right: -4px; bottom: 0; width: 8px;
+    cursor: col-resize; touch-action: none; z-index: 1;
+  }
+  .col-resizer:hover, .col-resizer.active { background: rgba(0, 0, 0, .15); }
+  body.resizing { cursor: col-resize; user-select: none; }
+  details { margin-top: 1rem; }
+  pre { overflow-x: auto; background: #f8f8f8; padding: .5rem; font-size: .85rem; }
+</style>
+</head>
+<body>
+<h1>iptoasn lookup</h1>
+
+<form id="form" novalidate>
+  <fieldset>
+    <legend>API server</legend>
+    <div class="row">
+      <input type="url" id="server" value="http://localhost:53661" aria-label="API server URL">
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Lookup type</legend>
+    <label><input type="radio" name="type" value="ip" checked> IP</label>
+    <label><input type="radio" name="type" value="as"> AS</label>
+    <label><input type="radio" name="type" value="country"> Country</label>
+  </fieldset>
+
+  <fieldset>
+    <legend id="query-label">IP address (IPv4 or IPv6)</legend>
+    <div class="row">
+      <input type="text" id="query" aria-labelledby="query-label" autocomplete="off" spellcheck="false" placeholder="150.214.1.1">
+      <button type="submit" id="submit">Look up</button>
+    </div>
+    <p id="error" class="error" role="alert"></p>
+  </fieldset>
+</form>
+
+<section id="result" aria-live="polite"></section>
+
+<script>
+(function () {
+  "use strict";
+
+  var form = document.getElementById("form");
+  var serverInput = document.getElementById("server");
+  var queryInput = document.getElementById("query");
+  var queryLabel = document.getElementById("query-label");
+  var submitBtn = document.getElementById("submit");
+  var errorEl = document.getElementById("error");
+  var resultEl = document.getElementById("result");
+
+  var TYPES = {
+    ip: { label: "IP address (IPv4 or IPv6)", placeholder: "150.214.1.1", path: "/v1/as/ip/" },
+    as: { label: "Autonomous System (AS) number", placeholder: "198096 or AS198096", path: "/v1/as/net/" },
+    country: { label: "Country code (ISO 3166-1 alpha-2)", placeholder: "ES", path: "/v1/country/ip/" }
+  };
+
+  var regionNames = null;
+  try { regionNames = new Intl.DisplayNames(["en"], { type: "region" }); } catch (e) { /* not supported */ }
+
+  var saved = localStorage.getItem("iptoasn-server");
+  if (saved) serverInput.value = saved;
+
+  function currentType() {
+    return form.querySelector("input[name=type]:checked").value;
+  }
+
+  form.querySelectorAll("input[name=type]").forEach(function (r) {
+    r.addEventListener("change", function () {
+      var t = TYPES[currentType()];
+      queryLabel.textContent = t.label;
+      queryInput.placeholder = t.placeholder;
+      errorEl.textContent = "";
+      queryInput.focus();
+    });
+  });
+
+  // --- Validation ---
+
+  function isIPv4(s) {
+    var octet = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+    return new RegExp("^" + octet + "(\\." + octet + "){3}$").test(s);
+  }
+
+  function isIPv6(s) {
+    if (s.indexOf(":") === -1 || !/^[0-9a-fA-F:.]+$/.test(s)) return false;
+    try {
+      // The URL parser validates full IPv6 syntax ("::", embedded IPv4, etc.)
+      new URL("http://[" + s + "]/");
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function countryName(cc) {
+    if (!regionNames || !cc || cc === "ZZ") return null;
+    try {
+      var name = regionNames.of(cc);
+      return name && name !== cc ? name : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function validate(type, value) {
+    if (!value) return { error: "Please enter a value." };
+    if (type === "ip") {
+      if (isIPv4(value) || isIPv6(value)) return { value: value };
+      return { error: "Not a valid IPv4 or IPv6 address." };
+    }
+    if (type === "as") {
+      var m = /^(?:AS)?(\d{1,10})$/i.exec(value);
+      var n = m ? Number(m[1]) : NaN;
+      if (n >= 1 && n <= 4294967295) return { value: String(n) };
+      return { error: "The AS must be a number between 1 and 4294967295 (optionally prefixed with AS)." };
+    }
+    var cc = value.toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc)) return { error: "The country code must be 2 letters (ISO 3166-1 alpha-2)." };
+    if (regionNames && !countryName(cc)) return { error: "\"" + cc + "\" is not a known country code." };
+    return { value: cc };
+  }
+
+  // --- Rendering ---
+
+  function el(tag, text, cls) {
+    var e = document.createElement(tag);
+    if (text !== undefined && text !== null) e.textContent = String(text);
+    if (cls) e.className = cls;
+    return e;
+  }
+
+  function kvTable(rows) {
+    var wrap = el("div", null, "table-wrap");
+    var table = el("table");
+    rows.forEach(function (r) {
+      var tr = el("tr");
+      tr.appendChild(el("th", r[0]));
+      tr.appendChild(el("td", r[1]));
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+    return wrap;
+  }
+
+  // Lets the user resize columns by dragging the right edge of each header.
+  // Double-clicking an edge restores the automatic layout.
+  function makeResizable(table) {
+    var ths = Array.prototype.slice.call(table.querySelectorAll("thead th"));
+
+    // Switch to a fixed layout using the current widths, so columns can
+    // also be made narrower than their content
+    function freeze() {
+      if (table.style.tableLayout === "fixed") return;
+      var widths = ths.map(function (th) { return th.getBoundingClientRect().width; });
+      ths.forEach(function (th, i) { th.style.width = widths[i] + "px"; });
+      table.style.width = table.getBoundingClientRect().width + "px";
+      table.style.tableLayout = "fixed";
+    }
+
+    function reset() {
+      ths.forEach(function (th) { th.style.width = ""; });
+      table.style.width = "";
+      table.style.tableLayout = "";
+    }
+
+    ths.forEach(function (th) {
+      th.classList.add("resizable");
+      var handle = el("span", null, "col-resizer");
+      handle.title = "Drag to resize, double-click to reset";
+      th.appendChild(handle);
+
+      handle.addEventListener("pointerdown", function (ev) {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        freeze();
+        var startX = ev.clientX;
+        var startCol = th.getBoundingClientRect().width;
+        var startTable = table.getBoundingClientRect().width;
+        handle.setPointerCapture(ev.pointerId);
+        handle.classList.add("active");
+        document.body.classList.add("resizing");
+
+        function move(e) {
+          var w = Math.max(30, startCol + e.clientX - startX);
+          th.style.width = w + "px";
+          table.style.width = (startTable + w - startCol) + "px";
+        }
+        function up() {
+          handle.removeEventListener("pointermove", move);
+          handle.removeEventListener("pointerup", up);
+          handle.removeEventListener("pointercancel", up);
+          handle.classList.remove("active");
+          document.body.classList.remove("resizing");
+        }
+        handle.addEventListener("pointermove", move);
+        handle.addEventListener("pointerup", up);
+        handle.addEventListener("pointercancel", up);
+      });
+      handle.addEventListener("dblclick", reset);
+    });
+  }
+
+  // columns: list of [header, function (network) -> cell text]
+  function networksTable(networks, columns) {
+    var wrap = el("div", null, "table-wrap");
+    var table = el("table");
+    var thead = el("thead");
+    var hr = el("tr");
+    hr.appendChild(el("th", "#"));
+    columns.forEach(function (c) { hr.appendChild(el("th", c[0])); });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    var tbody = el("tbody");
+    networks.forEach(function (n, i) {
+      var tr = el("tr");
+      tr.appendChild(el("td", i + 1));
+      columns.forEach(function (c) { tr.appendChild(el("td", c[1](n))); });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    makeResizable(table);
+    return wrap;
+  }
+
+  var NET_COLUMNS = [
+    ["First IP", function (n) { return n.first_ip; }],
+    ["Last IP", function (n) { return n.last_ip; }],
+    ["Network range", function (n) { return n.net_range; }]
+  ];
+
+  function withName(cc) {
+    var cn = countryName(cc);
+    return cc + (cn ? " (" + cn + ")" : "");
+  }
+
+  var RENDER = {
+    ip: function (d) {
+      var out = [el("h2", "IP " + d.ip)];
+      if (!d.announced) {
+        out.push(el("p", "This IP address is not announced in BGP."));
+        return out;
+      }
+      out.push(kvTable([
+        ["Announced", "Yes"],
+        ["AS", "AS" + d.as_number],
+        ["AS description", d.as_description],
+        ["Country", withName(d.as_country_code)],
+        ["First IP", d.first_ip],
+        ["Last IP", d.last_ip],
+        ["Network range", d.net_range]
+      ]));
+      return out;
+    },
+    as: function (d) {
+      var nets = d.networks || [];
+      var out = [el("h2", "AS" + d.as_number + (d.as_description ? " – " + d.as_description : "")),
+                 el("p", nets.length + " network(s)")];
+      if (nets.length) {
+        out.push(networksTable(nets, NET_COLUMNS.concat([
+          ["Country", function (n) { return n.as_country_code; }]
+        ])));
+      }
+      return out;
+    },
+    country: function (d) {
+      var nets = d.networks || [];
+      var out = [el("h2", "Country " + withName(d.country_code)), el("p", nets.length + " network(s)")];
+      if (nets.length) {
+        out.push(networksTable(nets, NET_COLUMNS.concat([
+          ["AS", function (n) { return n.as_number ? "AS" + n.as_number : ""; }],
+          ["AS description", function (n) { return n.as_description; }]
+        ])));
+      }
+      return out;
+    }
+  };
+
+  function show(nodes, url, json) {
+    resultEl.textContent = "";
+    resultEl.appendChild(el("p", "Request: " + url, "muted"));
+    nodes.forEach(function (n) { resultEl.appendChild(n); });
+    if (json !== undefined) {
+      var d = el("details");
+      d.appendChild(el("summary", "Received JSON"));
+      var txt = JSON.stringify(json, null, 2);
+      d.appendChild(el("pre", txt.length > 200000 ? txt.slice(0, 200000) + "\n…(truncated)" : txt));
+      resultEl.appendChild(d);
+    }
+  }
+
+  // --- Submission ---
+
+  form.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    errorEl.textContent = "";
+
+    var server = serverInput.value.trim().replace(/\/+$/, "");
+    try {
+      var u = new URL(server);
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
+    } catch (e) {
+      errorEl.textContent = "Invalid server URL (it must start with http:// or https://).";
+      serverInput.focus();
+      return;
+    }
+    localStorage.setItem("iptoasn-server", server);
+
+    var type = currentType();
+    var v = validate(type, queryInput.value.trim());
+    if (v.error) {
+      errorEl.textContent = v.error;
+      queryInput.focus();
+      return;
+    }
+
+    var url = server + TYPES[type].path + encodeURIComponent(v.value);
+    submitBtn.disabled = true;
+    resultEl.textContent = "Looking up…";
+
+    fetch(url, { headers: { Accept: "application/json" } })
+      .then(function (res) {
+        return res.text().then(function (body) {
+          if (!res.ok) throw new Error("HTTP error " + res.status + ": " + body.trim());
+          try { return JSON.parse(body); } catch (e) { throw new Error("The response is not valid JSON."); }
+        });
+      })
+      .then(function (data) {
+        show(RENDER[type](data), url, data);
+      })
+      .catch(function (err) {
+        var msg = err instanceof TypeError
+          ? "Could not connect to " + server + " (server down or missing CORS header?)."
+          : err.message;
+        show([el("p", msg, "error")], url);
+      })
+      .finally(function () { submitBtn.disabled = false; });
+  });
+})();
+</script>
+</body>
+</html>

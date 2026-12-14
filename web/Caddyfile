@@ -1,0 +1,42 @@
+# Caddyfile for the iptoasn web query page.
+#
+# Install location:
+#   - This file:   /etc/caddy/Caddyfile  (default path used by the Caddy
+#                  package/systemd service; or run: caddy run --config <path>)
+#   - The page:    copy web/index.html to /var/www/iptoasn/index.html
+#                    sudo mkdir -p /var/www/iptoasn
+#                    sudo cp web/index.html /var/www/iptoasn/index.html
+#                  Make sure the caddy user can read it (e.g. mode 644).
+#
+# Apply changes with: sudo systemctl reload caddy
+
+# The explicit "http://" prefix makes Caddy listen only on port 80 and
+# disables automatic HTTPS (no certificate is requested for this site).
+http://servidor.ejemplo.org {
+	# Directory that contains index.html
+	root * /var/www/iptoasn
+
+	# Optional: proxy the API through this same host, so the page can use
+	# "http://servidor.ejemplo.org" as API server URL. Without this, the
+	# default "http://localhost:53661" in the page refers to the machine
+	# running the browser, not to this server.
+	# If the page calls the API on another host/port instead, start the API
+	# with: iptoasn-webservice --cors http://servidor.ejemplo.org
+	# reverse_proxy /v1/* 127.0.0.1:53661
+
+	# Basic hardening headers
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		-Server
+	}
+
+	# Compress responses when the client supports it
+	encode zstd gzip
+
+	# Serve static files; "/" resolves to index.html
+	file_server
+
+	# Access log (stdout/journald by default)
+	log
+}
